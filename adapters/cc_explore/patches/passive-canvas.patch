@@ -1,0 +1,70 @@
+--- a/browser_env/inspector.py
++++ b/browser_env/inspector.py
+@@ -222,15 +222,10 @@
+                   const viewport = vw * vh;
+                   const canvases = Array.from(document.querySelectorAll('canvas'));
+                   let maxCanvasFrac = 0;
+-                  let webgl = false;
+                   for (const c of canvases) {
+                     const r = c.getBoundingClientRect();
+                     const frac = (r.width * r.height) / viewport;
+                     if (frac > maxCanvasFrac) maxCanvasFrac = frac;
+-                    try {
+-                      if (c.getContext('webgl') || c.getContext('webgl2') ||
+-                          c.getContext('experimental-webgl')) webgl = true;
+-                    } catch (e) {}
+                   }
+                   const bodyText = (document.body && document.body.innerText || '').trim();
+                   const interactive = document.querySelectorAll(
+@@ -241,7 +236,6 @@
+                     viewport_h: vh,
+                     canvas_count: canvases.length,
+                     max_canvas_viewport_fraction: Math.round(maxCanvasFrac * 100) / 100,
+-                    webgl_detected: webgl,
+                     svg_count: document.querySelectorAll('svg').length,
+                     img_count: document.querySelectorAll('img').length,
+                     visible_text_len: bodyText.length,
+@@ -263,9 +257,9 @@
+ 
+         frac = float(data.get("max_canvas_viewport_fraction", 0) or 0)
+         # Heuristic verdict the agent can lean on: a canvas covering most of
+-        # the viewport (or any WebGL context) means the "interesting" content
++        # the viewport means the "interesting" content
+         # is almost certainly painted, not in the DOM.
+-        if data.get("webgl_detected") or frac >= 0.5:
++        if frac >= 0.5:
+             surface = "canvas_dominant"
+             hint = (
+                 "A large canvas/WebGL surface dominates the viewport. Content "
+@@ -290,7 +284,6 @@
+         summary = (
+             f"surface={surface} "
+             f"max_canvas_viewport_fraction={frac} "
+-            f"webgl={bool(data.get('webgl_detected'))} "
+             f"canvas_count={data.get('canvas_count')} "
+             f"svg_count={data.get('svg_count')} "
+             f"visible_text_len={data.get('visible_text_len')} "
+@@ -596,20 +589,16 @@
+   const vh = window.innerHeight || 1;
+   const viewport = vw * vh;
+ 
+-  // --- surface detection (mirror scan_render_mode) ---
++  // Inspect geometry only. getContext() can claim an app canvas before its first draw.
+   const canvases = Array.from(document.querySelectorAll('canvas'));
+-  let maxCanvasFrac = 0, webgl = false;
++  let maxCanvasFrac = 0;
+   for (const c of canvases) {
+     const r = c.getBoundingClientRect();
+     const frac = (r.width * r.height) / viewport;
+     if (frac > maxCanvasFrac) maxCanvasFrac = frac;
+-    try {
+-      if (c.getContext('webgl') || c.getContext('webgl2') ||
+-          c.getContext('experimental-webgl')) webgl = true;
+-    } catch (e) {}
+   }
+   let surface = 'dom_native';
+-  if (webgl || maxCanvasFrac >= 0.5) surface = 'canvas_dominant';
++  if (maxCanvasFrac >= 0.5) surface = 'canvas_dominant';
+   else if (canvases.length && maxCanvasFrac >= 0.15) surface = 'canvas_partial';
+ 
+   const roleFor = (el) => {
