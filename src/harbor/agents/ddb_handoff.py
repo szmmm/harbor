@@ -40,18 +40,20 @@ def safe_detail(value, secret: str = "") -> str:
     return re.sub(r"https?://[^\s<>\"']+", "<URL redacted>", text)[:2000]
 
 
+def completed_build(task: dict[str, Any]) -> dict[str, Any]:
+    """Read the final build event, or the terminal result of a webhook-only task."""
+    for event in reversed(task.get("events") or []):
+        if event.get("type") == "build_complete":
+            return event.get("data") or {}
+    result = task.get("result")
+    return result if isinstance(result, dict) and result.get("mode") else {}
+
+
 def make_handoff(
     task: dict[str, Any], transfer: dict[str, Any], *, secret: str = ""
 ) -> dict[str, Any]:
     result = task.get("result") or {}
-    build = next(
-        (
-            e.get("data") or {}
-            for e in reversed(task.get("events") or [])
-            if e.get("type") == "build_complete"
-        ),
-        {},
-    )
+    build = completed_build(task)
     return {
         "schema_version": 1,
         "execution": {
@@ -66,6 +68,7 @@ def make_handoff(
         },
         "build": {
             "mode": build.get("mode"),
+            "revision_id": build.get("revision_id"),
             "skipped": build.get("skipped"),
             "runtime_state": build.get("runtime_state"),
             "success": build.get("success"),

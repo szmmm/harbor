@@ -56,13 +56,14 @@ import uuid
 from io import BytesIO
 from pathlib import Path
 from typing import Any, override
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 import httpx
 
 from harbor.agents.base import BaseAgent
 from harbor.agents.ddb_handoff import (
     WorkspaceTransferError,
+    completed_build,
     download_complete_workspace,
     extract_workspace_archive,
     make_handoff,
@@ -466,7 +467,9 @@ class DDB(BaseAgent):
 
     When ``publish_preview_url`` is set (default), DDB's preview URL is written to
     ``PREVIEW_URL_SANDBOX_PATH`` in the sandbox so a URL-based verifier can target
-    the remote app; pass ``--agent-kwarg publish_preview_url=false`` to disable it.
+    the remote app. Graded remote previews default to a pinned static revision;
+    use ``--agent-kwarg preview_mode=auto`` for DDB's automatic selection.
+    Pass ``--agent-kwarg publish_preview_url=false`` to disable it.
     """
 
     def __init__(
@@ -479,11 +482,15 @@ class DDB(BaseAgent):
         proxy_url: str | None = None,
         trajectory_score_type: str = DEFAULT_TRAJECTORY_SCORE_TYPE,
         *args: Any,
+        preview_mode: str = "auto",
         **kwargs: Any,
     ) -> None:
         super().__init__(*args, **kwargs)
         self._platform = platform
         self._task_timeout_sec = task_timeout_sec
+        if preview_mode not in ("auto", "static"):
+            raise ValueError("DDB preview_mode must be auto or static")
+        self._preview_mode = preview_mode
         self._publish_preview_url = publish_preview_url
         self._log_preview_state = log_preview_state
         self.training = training
@@ -537,6 +544,13 @@ class DDB(BaseAgent):
         deployment under a different host (``DDB_PREVIEW_BASE_URL``). With the
         default (preview base == base URL) this is a no-op beyond validation.
         """
+        if self._preview_mode == "static":
+            # Keep CN's signed revision URL byte-for-byte, including query escaping.
+            if isinstance(url, str) and url.startswith(
+                (self._base_url + "/", self._preview_base_url + "/")
+            ):
+                return url
+            return None
         url = self._absolute_url(url)
         if not url:
             return None
@@ -546,6 +560,41 @@ class DDB(BaseAgent):
             )
             return None
         return f"{self._preview_base_url}/{url[len(self._base_url) + 1 :]}"
+
+    def _static_preview_error(
+        self, task: dict[str, Any], app_id: str | None
+    ) -> str | None:
+        build = completed_build(task)
+        mode = build.get("mode")
+        if mode in ("draft_failed", "draft_unavailable"):
+            return f"{mode}: {build.get('error') or 'No graded artifact available'}"
+        if task.get("status") != "completed":
+            # Model failures and cancellations can precede the build entirely.
+            return None
+        result = task.get("result") or {}
+        if result.get("success") is not True or result.get("mode") != "static":
+            return "DDB did not confirm a successful static preview"
+        if build.get("success") is not True or mode != "static":
+            return "DDB build did not confirm a successful static preview"
+        revision = result.get("revision_id")
+        if not isinstance(revision, str) or not re.fullmatch(
+            r"[A-Za-z0-9_-]+", revision
+        ):
+            return "Static preview is missing a valid revision ID"
+        url = self._public_preview_url(result.get("preview_url"))
+        if not url:
+            return "Static preview URL is missing or outside the configured DDB origins"
+        if build.get("revision_id", revision) != revision:
+            return "Static build event and terminal result disagree on the revision"
+        expected_path = f"/preview-static/{app_id}/__revision/{revision}"
+        parsed = urlsplit(url)
+        if (
+            not app_id
+            or parsed.path.rstrip("/") != expected_path
+            or not parse_qs(parsed.query).get("token")
+        ):
+            return "Static preview URL must identify this app and revision and include its token"
+        return None
 
     @staticmethod
     @override
@@ -722,7 +771,9 @@ class DDB(BaseAgent):
             if len(assistant_turn) > 1:
                 trajectories[agent_id]["messages"].append(assistant_turn)
         for agent_id in (
-            trajectories if os.environ.get("TRAJECTORY_REWARD_ENABLED", "1") != "0" else {}
+            trajectories
+            if os.environ.get("TRAJECTORY_REWARD_ENABLED", "1") != "0"
+            else {}
         ):
             trajectory_scores[agent_id] = get_trajectory_score(
                 trajectories[agent_id]["messages"],
@@ -804,16 +855,23 @@ class DDB(BaseAgent):
                     (self.logs_dir / "task.json").write_text(
                         json.dumps(task, indent=4, ensure_ascii=False)
                     )
-                    if self._log_preview_state:
-                        await self._record_output_state(task, context)
 
+                    if not app_id:
+                        app_id = task.get("app_id")
+                        self._app_id_to_delete = app_id
                     result = task.get("result")
                     success = (
                         result.get("success") if isinstance(result, dict) else False
                     )
-                    # Grade completed executions even when DDB reports a build failure.
-                    if task.get("status") != "completed":
-                        failure = await self._capture_failure(task, session_id)
+                    artifact_error = None
+                    if self._preview_mode == "static":
+                        artifact_error = self._static_preview_error(task, app_id)
+                    if self._log_preview_state and not artifact_error:
+                        await self._record_output_state(task, context)
+                    if task.get("status") != "completed" or artifact_error:
+                        failure = await self._capture_failure(
+                            task, session_id, artifact_error=artifact_error
+                        )
                         context.metadata["ddb_failure"] = failure
                         error = failure["error"]
                         status = task.get("status")
@@ -954,6 +1012,8 @@ class DDB(BaseAgent):
             "callback_url": callback_url,
             "callback_secret": callback_secret,
         }
+        if self._preview_mode == "static":
+            payload["preview_mode"] = "static"
         if self.model_name:
             payload["model"] = self.model_name
         if self._platform:
@@ -1017,9 +1077,12 @@ class DDB(BaseAgent):
             json.dumps(payload, indent=4, ensure_ascii=False)
         )
         task = await self._fetch_task(client, task_id)
-        if task is None:
+        if task is None or (
+            self._preview_mode == "static"
+            and task.get("status") not in TERMINAL_STATUSES
+        ):
             self.logger.warning(
-                f"Could not fetch the record of DDB task {task_id}; falling back to the webhook payload"
+                f"No terminal record available for DDB task {task_id}; using its terminal webhook"
             )
             task = self._task_from_webhook(payload)
         return task
@@ -1049,7 +1112,11 @@ class DDB(BaseAgent):
         return task
 
     async def _capture_failure(
-        self, task: dict[str, Any], session_id: str | None
+        self,
+        task: dict[str, Any],
+        session_id: str | None,
+        *,
+        artifact_error: str | None = None,
     ) -> dict[str, Any]:
         """Keep the actual DDB error and proxy progress before cleanup."""
         result = task.get("result") or {}
@@ -1075,7 +1142,7 @@ class DDB(BaseAgent):
                     },
                 }
             )
-        candidates = [task.get("error"), result.get("error")]
+        candidates = [artifact_error, task.get("error"), result.get("error")]
         for event in reversed(events):
             candidates.extend(event.get(key) for key in ("error", "detail", "message"))
         failure = {
@@ -1087,6 +1154,13 @@ class DDB(BaseAgent):
             ),
             "events": events[-6:],
         }
+        if artifact_error:
+            build = completed_build(task)
+            failure.update(
+                kind="artifact",
+                mode=build.get("mode"),
+                revision_id=build.get("revision_id"),
+            )
         proxy_url = self.proxy_url
         if session_id is not None and proxy_url is not None:
             try:
@@ -1324,6 +1398,8 @@ class DDB(BaseAgent):
                 self._preview_publication_error = (
                     f"Preview URL publication failed: {type(exc).__name__}"
                 )
+                if self._preview_mode == "static":
+                    raise RuntimeError(self._preview_publication_error) from exc
                 self.logger.warning(self._preview_publication_error)
         # 2. Upload source code list
         marker = self.logs_dir / "source_codes.txt"
@@ -1466,6 +1542,7 @@ class DDB(BaseAgent):
         metadata.update(
             {
                 "ddb_status": task.get("status"),
+                "ddb_revision_id": result.get("revision_id"),
                 "iterations": result.get("iterations"),
                 "execution_time": result.get("execution_time"),
                 "final_answer": (result.get("final_answer") or ""),

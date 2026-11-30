@@ -261,13 +261,15 @@ def test_agent_name_of_rejects_an_id_that_cannot_hold_a_uuid(malformed):
 
 def test_metadata_merges_proto_and_trial(proto):
     trial = make_trial(
-        {MAIN: [(4, 4)]}, verifier_score=0.25, trajectory_scores={MAIN: 0.8}
+        {MAIN: [(4, 4)]}, verifier_score=0.25, trajectory_scores={MAIN: 0.8},
+        ddb_revision_id="revision-9",
     )
     [sample] = trial_to_samples(proto, trial, rollout_uid=5)
 
     assert sample.metadata["source"] == "prompt-data"  # from the prototype
     assert sample.metadata["harbor_task_id"] == "task-000001"
     assert sample.metadata["ddb_task_id"] == "task-42"
+    assert sample.metadata["ddb_revision_id"] == "revision-9"
     assert sample.metadata["trajectory_score"] == 0.8
     assert sample.metadata["verifier_score"] == 0.25
     assert sample.session_id == "deadbeef"

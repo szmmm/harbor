@@ -466,6 +466,7 @@ def _to_trial_rollout(task_id: str, trial_result: Any) -> TrialRollout:
         trial_name=getattr(trial_result, "trial_name", None),
         session_id=metadata.get("proxy_session_id"),
         ddb_task_id=metadata.get("ddb_task_id"),
+        ddb_revision_id=metadata.get("ddb_revision_id"),
         error=error,
     )
     if not trial.has_tokens:

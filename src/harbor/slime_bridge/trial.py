@@ -87,6 +87,7 @@ class TrialRollout:
     ddb_task_id: str | None = None
     error: str | None = None
     output_state: dict[str, Any] = field(default_factory=dict)
+    ddb_revision_id: str | None = None
 
     @property
     def has_tokens(self) -> bool:

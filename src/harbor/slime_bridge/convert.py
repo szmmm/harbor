@@ -20,8 +20,7 @@ sample to the trainer, so nothing is carried on the chance it proves useful: the
 two scores above, ``harbor_task_id`` (the GRPO baseline's group key, ``reward.py``),
 ``agent_name`` (the stream's role: per-role shaping in a custom RM, and how a
 widened gate shows up), ``num_turns`` and ``len_capped`` (metrics, ``rollout.py``),
-and ``ddb_task_id`` -- the one provenance handle, because a sample the judge
-scored 0 is worth tracing back to the workspace the agent built.
+and the DDB task and revision IDs for tracing a score to the graded artifact.
 
 The shape harbor hands us, per agent (harbor/src/harbor/agents/installed/ddb.py ``_parse_record``)::
 
@@ -205,6 +204,7 @@ def agent_to_sample(
         # rollout._train logs their batch means to wandb; no RM reads them.
         "verifier_components": dict(trial.verifier_components),
         "ddb_task_id": trial.ddb_task_id,
+        "ddb_revision_id": trial.ddb_revision_id,
     }
 
     _assert_slime_invariants(sample, agent_id)

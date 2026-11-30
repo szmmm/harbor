@@ -61,6 +61,7 @@ def test_admission_uses_execution_completion(tmp_path, monkeypatch, status, succ
         "_base_url": "https://ddb.test",
         "_api_key": "test",
         "_log_preview_state": False,
+        "_preview_mode": "auto",
         "training": False,
         "_publish_preview_url": False,
         "_preview_base_url": "https://ddb.test",
@@ -584,3 +585,206 @@ def test_file_pull_skips_next_build_files_before_reading_and_keeps_assets(tmp_pa
     for path, content in files.items():
         assert (tmp_path / path).read_bytes() == content
     assert not (tmp_path / ".next").exists()
+
+
+PINNED_URL = "https://ddb.test/preview-static/app/__revision/rev-7/?token=a%2Bb%3D&v=1"
+STATIC_RESULT = {
+    "success": True,
+    "mode": "static",
+    "revision_id": "rev-7",
+    "preview_url": PINNED_URL,
+}
+
+
+@pytest.mark.parametrize("record_state", ["completed", "unavailable", "running"])
+@pytest.mark.asyncio
+async def test_static_task_handoff(tmp_path, monkeypatch, record_state):
+    from harbor.agents.installed import ddb
+
+    agent = DDB(
+        logs_dir=tmp_path,
+        preview_mode="static",
+        training=False,
+        extra_env={
+            "DDB_BASE_URL": "https://ddb.test",
+            "DDB_PREVIEW_BASE_URL": "https://alternate.test",
+        },
+    )
+    events = [
+        {"type": "complete", "data": {"success": True}},
+        {"type": "build_complete", "data": STATIC_RESULT},
+    ]
+    callback = {
+        "task_id": "task",
+        "app_id": "app",
+        "status": "success",
+        "result": STATIC_RESULT,
+    }
+    listener = SimpleNamespace(
+        advertised_url="https://callback.test",
+        secret="test",
+        register=AsyncMock(return_value=callback),
+        discard=lambda _: None,
+    )
+    monkeypatch.setattr(ddb, "_acquire_listener", AsyncMock(return_value=listener))
+    monkeypatch.setattr(ddb, "_release_listener", AsyncMock())
+
+    def respond(request):
+        if request.method == "POST":
+            assert request.url.path == "/api/v1/tasks"
+            assert json.loads(request.content)["preview_mode"] == "static"
+            return httpx.Response(200, json={"task_id": "task", "app_id": "app"})
+        assert request.url.path == "/api/v1/tasks/task"
+        return httpx.Response(
+            200, json={**callback, "status": "completed", "events": events}
+        )
+
+    if record_state == "running":
+        monkeypatch.setattr(
+            agent, "_fetch_task", AsyncMock(return_value={"status": "running"})
+        )
+    elif record_state == "unavailable":
+        monkeypatch.setattr(agent, "_fetch_task", AsyncMock(return_value=None))
+    client_class = httpx.AsyncClient
+    monkeypatch.setattr(
+        ddb.httpx,
+        "AsyncClient",
+        lambda **kwargs: client_class(transport=httpx.MockTransport(respond), **kwargs),
+    )
+    agent._workspace_transfer = receipt({})
+    agent.pull_workspace = AsyncMock(return_value=True)
+    ctx = SimpleNamespace(metadata={})
+    uploaded = {}
+
+    async def upload(p, destination):
+        uploaded[destination] = p.read_text()
+
+    env = SimpleNamespace(
+        upload_file=upload, ensure_dirs=AsyncMock(), upload_dir=AsyncMock()
+    )
+    await agent.run("Build the lecture", env, ctx)
+    assert uploaded[ddb.PREVIEW_URL_SANDBOX_PATH] == PINNED_URL
+    assert ctx.metadata["preview_url"] == PINNED_URL
+    assert ctx.metadata["ddb_revision_id"] == "rev-7"
+    build = json.loads(uploaded["/tmp/harbor_ddb_handoff.json"])["build"]
+    assert (build["mode"], build["revision_id"], build["success"]) == (
+        "static",
+        "rev-7",
+        True,
+    )
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"mode": "live"},
+        {"revision_id": None},
+        {"success": False},
+        {"preview_url": None},
+        {"preview_url": "https://ddb.test/preview/app/?token=x"},
+        {"preview_url": PINNED_URL.replace("rev-7", "rev-6")},
+        {"preview_url": PINNED_URL.split("?")[0]},
+        {"preview_url": PINNED_URL.replace("ddb.test", "other.test")},
+    ],
+)
+def test_static_mode_rejects_ungradable_results(tmp_path, change):
+    a = DDB(
+        logs_dir=tmp_path,
+        preview_mode="static",
+        extra_env={"DDB_BASE_URL": "https://ddb.test"},
+    )
+    task = {"status": "completed", "result": {**STATIC_RESULT, **change}}
+    assert a._static_preview_error(task, "app")
+
+
+@pytest.mark.parametrize("mode", ["draft_failed", "draft_unavailable", None])
+@pytest.mark.asyncio
+async def test_static_task_failure_stops_before_grading(
+    tmp_path, monkeypatch, mode
+):
+    from harbor.agents.installed import ddb
+
+    agent = DDB(logs_dir=tmp_path, preview_mode="static", training=False)
+    monkeypatch.setattr(
+        ddb,
+        "_acquire_listener",
+        AsyncMock(return_value=SimpleNamespace(advertised_url="test", secret="test")),
+    )
+    monkeypatch.setattr(ddb, "_release_listener", AsyncMock())
+    agent.submit_task = AsyncMock(return_value={"app_id": "app", "task_id": "task"})
+    events = (
+        [
+            {
+                "type": "build_complete",
+                "data": {"mode": mode, "success": False, "error": "build problem"},
+            }
+        ]
+        if mode
+        else []
+    )
+    agent.wait_for_webhook = AsyncMock(
+        return_value={
+            "status": "failed",
+            "task_id": "task",
+            "result": None,
+            "events": events,
+            "error": "build problem" if mode else "upstream model failed",
+        }
+    )
+    agent.push_data_to_sandbox = AsyncMock()
+    agent._abandon = AsyncMock()
+    context = SimpleNamespace(metadata={})
+    with pytest.raises(RuntimeError, match=mode or "upstream model failed"):
+        await agent.run("Build", SimpleNamespace(upload_file=AsyncMock()), context)
+    agent.push_data_to_sandbox.assert_not_awaited()
+    failure = json.loads((tmp_path / "failure.json").read_text())
+    if mode:
+        assert failure["kind"] == "artifact" and failure["mode"] == mode
+    else:
+        assert "kind" not in failure
+    assert context.metadata["ddb_failure"] == failure
+
+
+@pytest.mark.parametrize(
+    ("disabled", "kwargs", "expected"),
+    [
+        (False, {}, "static"),
+        (True, {}, None),
+        (False, {"preview_mode": "auto"}, None),
+        (False, {"publish_preview_url": False}, None),
+    ],
+)
+@pytest.mark.asyncio
+async def test_graded_trial_static_request(tmp_path, disabled, kwargs, expected):
+    from harbor.models.trial.config import AgentConfig, TaskConfig, TrialConfig
+    from harbor.trial.single_step import SingleStepTrial
+    from uuid import uuid4
+
+    trial = object.__new__(SingleStepTrial)
+    trial.config = TrialConfig(
+        task=TaskConfig(path=tmp_path), agent=AgentConfig(name="ddb", kwargs=kwargs)
+    )
+    trial.config.verifier.disable = disabled
+    trial.paths = SimpleNamespace(agent_dir=tmp_path)
+    trial.task = SimpleNamespace(
+        config=SimpleNamespace(environment=SimpleNamespace(mcp_servers=[]))
+    )
+    trial._effective_skills_dir = None
+    trial._id = uuid4()
+    trial.logger = logging.getLogger(__name__)
+    trial._init_agent()
+
+    def submit(request):
+        payload = json.loads(request.content)
+        if expected:
+            assert payload["preview_mode"] == expected
+        else:
+            assert "preview_mode" not in payload
+        return httpx.Response(200, json={"task_id": "task"})
+
+    async with httpx.AsyncClient(
+        base_url="https://ddb.test", transport=httpx.MockTransport(submit)
+    ) as client:
+        await trial.agent.submit_task(
+            client, "Build", "https://callback.test", "secret"
+        )

@@ -63,6 +63,7 @@ def full_metadata():
         "weight_versions": {"ddt_agentabababababababababababababababab": ["v1"]},
         "proxy_session_id": "deadbeef",
         "ddb_task_id": "task-42",
+        "ddb_revision_id": "revision-9",
     }
 
 
@@ -79,6 +80,7 @@ def test_every_recorded_metadata_key_reaches_the_trial():
     assert trial.weight_versions == {"ddt_agentabababababababababababababababab": ["v1"]}
     assert trial.session_id == "deadbeef"
     assert trial.ddb_task_id == "task-42"
+    assert trial.ddb_revision_id == "revision-9"
 
 
 def test_the_two_scores_come_from_different_places():

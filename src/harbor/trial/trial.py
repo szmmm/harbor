@@ -782,6 +782,13 @@ class Trial(ABC):
                 "trial_paths": self.paths,
                 "agent_timeout_sec": self._agent_timeout_sec,
             }
+        if (
+            self.config.agent.name == AgentName.DDB.value
+            and not self.config.verifier.disable
+            and self.config.agent.kwargs.get("publish_preview_url", True)
+            and "preview_mode" not in self.config.agent.kwargs
+        ):
+            extra_kwargs["preview_mode"] = "static"
         mcp_servers = {
             server.name: server
             for server in [
