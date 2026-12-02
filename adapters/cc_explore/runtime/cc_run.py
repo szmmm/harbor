@@ -16,6 +16,7 @@ from pathlib import Path
 from urllib.parse import urlsplit, urlunsplit
 
 from handoff import load_handoff
+from screenshot_window import compact_screenshots, filtered_messages
 from test_explore import (
     APP_DIR,
     APP_READY_TIMEOUT,
@@ -132,7 +133,7 @@ def run_cli(private, context, skill, rules, key, base):
         supplement.write_text("\n\n".join(rules.values()))
         cmd.extend(["--append-system-prompt-file", str(supplement)])
     cmd.extend(["--", "/" + skill])
-    with subprocess.Popen(
+    with filtered_messages(env, compact_screenshots), subprocess.Popen(
         cmd,
         cwd=project,
         env=env,

@@ -12,6 +12,20 @@ from mcp import ClientSession, StdioServerParameters
 from mcp.client.stdio import stdio_client
 
 
+def check_image_window():
+    sys.path.insert(0, "/tests")
+    from screenshot_window import compact_screenshots
+
+    results = []
+    for index in range(5):
+        results.append({"type": "tool_result", "tool_use_id": str(index), "content": [
+            {"type": "text", "text": f"e{index}"}, {"type": "image", "source": {"data": str(index)}}]})
+    compact_screenshots([{"role": "user", "content": results[:3]},
+                         {"role": "user", "content": results[3:]}])
+    assert [r["content"][0]["text"] for r in results] == [f"e{i}" for i in range(5)]
+    assert [r["content"][1]["source"]["data"] for r in results if r["content"][1]["type"] == "image"] == ["2", "3", "4"]
+
+
 async def check_mcp(root):
     rubric = root / "rubric.json"
     tree = {k: {"children": []} for k in ("intention", "content", "static", "dynamic")}
@@ -124,6 +138,7 @@ def check_failure(root):
 
 
 if __name__ == "__main__":
+    check_image_window()
     with tempfile.TemporaryDirectory() as tmp:
         asyncio.run(check_mcp(Path(tmp)))
         check_failure(Path(tmp))
