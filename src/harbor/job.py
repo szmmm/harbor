@@ -2,7 +2,7 @@ import asyncio
 import logging
 import shutil
 from collections import defaultdict
-from datetime import datetime
+from datetime import UTC, datetime
 from typing import Any
 from uuid import uuid4
 
@@ -459,8 +459,9 @@ class Job:
         *,
         updated_at: datetime | None = None,
     ) -> None:
-        updated_at = updated_at or datetime.now()
-        self._job_result.updated_at = updated_at
+        self._job_result.updated_at = (
+            updated_at.astimezone(UTC) if updated_at is not None else datetime.now(UTC)
+        )
         self._job_result.stats.update_progress_counts(
             n_total_trials=self._job_result.n_total_trials,
             n_running_trials=len(self._running_trial_names),
@@ -765,9 +766,10 @@ class Job:
         """Run all configured trials and return the final aggregated job result."""
         try:
             started_at = (
-                self._existing_job_result.started_at
+                # Older Harbor jobs saved local wall time without an offset.
+                self._existing_job_result.started_at.astimezone(UTC)
                 if self._existing_job_result is not None
-                else datetime.now()
+                else datetime.now(UTC)
             )
             self._job_result = JobResult(
                 id=self._id,
@@ -885,7 +887,7 @@ class Job:
             self._job_result.stats = final_stats
             self._job_result.trial_results = combined_trial_results
 
-            finished_at = datetime.now()
+            finished_at = datetime.now(UTC)
             self._job_result.finished_at = finished_at
             self._refresh_job_progress(updated_at=finished_at)
             self._write_job_result(exclude_trial_results=True)
@@ -899,7 +901,7 @@ class Job:
                 # In-memory only, so telemetry gets a duration while the
                 # persisted result keeps finished_at unset: consumers such as
                 # the viewer treat a set finished_at as a completed job.
-                job_result.finished_at = datetime.now()
+                job_result.finished_at = datetime.now(UTC)
                 capture_job_finished_async(self, job_result, exception=exc)
             raise
         finally:

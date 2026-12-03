@@ -1,6 +1,6 @@
-from collections import defaultdict
-from datetime import datetime, timezone
 import logging
+from collections import defaultdict
+from datetime import UTC, datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -99,10 +99,23 @@ def _hook_event(
 
 
 @pytest.mark.unit
+@pytest.mark.parametrize("resume", [False, True], ids=["new", "legacy-local"])
 async def test_job_writes_initial_result_before_trials_run(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, resume: bool
 ) -> None:
     job = _make_job(tmp_path)
+    legacy_start = datetime(2020, 4, 28, 13, 27, 57, tzinfo=UTC)
+    if resume:
+        job._job_result_path.write_text(
+            JobResult(
+                id=job.id,
+                started_at=legacy_start.astimezone().replace(tzinfo=None),
+                n_total_trials=1,
+                stats=JobStats.from_counts(n_total_trials=1),
+            ).model_dump_json()
+        )
+        job._close_logger_handlers()
+        job = _make_job(tmp_path)
     trial_config = job._trial_configs[0]
     trial_result = _trial_result(trial_config)
 
@@ -110,6 +123,12 @@ async def test_job_writes_initial_result_before_trials_run(
         result_path = job.job_dir / "result.json"
         assert result_path.exists()
         partial_result = JobResult.model_validate_json(result_path.read_text())
+        assert partial_result.started_at.utcoffset() == timedelta(0)
+        assert partial_result.updated_at is not None
+        assert partial_result.updated_at.utcoffset() == timedelta(0)
+        assert partial_result.started_at <= partial_result.updated_at
+        if resume:
+            assert partial_result.started_at == legacy_start
         assert partial_result.n_total_trials == 1
         assert partial_result.stats.n_completed_trials == 0
         assert partial_result.stats.n_pending_trials == 1
@@ -126,6 +145,9 @@ async def test_job_writes_initial_result_before_trials_run(
     assert result.stats.n_completed_trials == 1
     assert persisted.stats.n_completed_trials == 1
     assert persisted.stats.n_pending_trials == 0
+    assert persisted.finished_at is not None
+    assert persisted.finished_at.utcoffset() == timedelta(0)
+    assert persisted.started_at <= persisted.finished_at
     assert persisted.updated_at == persisted.finished_at
 
 
