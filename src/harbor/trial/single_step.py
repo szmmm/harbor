@@ -1,6 +1,11 @@
 from typing import override
 import asyncio
+import json
+from uuid import uuid4
 
+from harbor.verifier.verifier import RewardFileNotFoundError
+
+from harbor.agents.installed.ddb import DDB
 from harbor.agents.installed.base import NonZeroAgentExitCodeError
 from harbor.models.task.task import Task
 from harbor.models.task.verifier_mode import (
@@ -13,6 +18,7 @@ from harbor.tasks.client import TaskDownloadResult
 from harbor.trial.errors import AgentTimeoutError, VerifierTimeoutError
 from harbor.trial.hooks import TrialEvent
 from harbor.trial.trial import Trial
+from harbor.utils.env import resolve_env_vars
 
 
 class SingleStepTrial(Trial):
@@ -85,6 +91,54 @@ class SingleStepTrial(Trial):
         finally:
             await self._sync_agent_output(self.result)
 
+    async def _judge_copy_env(self) -> dict[str, str]:
+        layout = self.task.config.metadata.get("ddb_judge_copies")
+        if not layout or not isinstance(self.agent, DDB):
+            return {}
+        env = resolve_env_vars(
+            {**self.task.config.verifier.env, **self.config.verifier.env}
+        )
+        if "DDB_JUDGE_URLS" in env:
+            raise ValueError(
+                "DDB_JUDGE_URLS is assigned by Harbor for each verifier attempt"
+            )
+        if layout == "reference":
+            judges = ["pass-1", "pass-2"]
+        else:
+            raise ValueError(f"Unknown DDB judge layout: {layout}")
+        urls = await self.agent.judge_urls(judges)
+        return {"DDB_JUDGE_URLS": json.dumps(urls)}
+
+    async def _run_reference_verifier(self, env, user):
+        # A pair belongs to one verification, even when replaying a prior trial.
+        if "REFERENCE_JUDGE_PAIR" in self.config.verifier.env:
+            raise ValueError("Harbor assigns REFERENCE_JUDGE_PAIR")
+        pair = uuid4().hex
+        folder = self.paths.verifier_dir / f"pair-{pair}"
+        urls = json.loads(env.get("DDB_JUDGE_URLS", "[]"))
+        for attempt in range(1, 4):
+            if attempt > 1:
+                missing = [
+                    i for i in range(2)
+                    if not (folder / f"pass-{i + 1}" / "reward.json").is_file()
+                ]
+                labels = [f"pass-{i + 1}-attempt-{attempt}" for i in missing]
+                self.logger.info("Retrying reference judges %s", labels)
+                if urls and missing:
+                    fresh = await self.agent.judge_urls(labels)
+                    for i, url in zip(missing, fresh, strict=True):
+                        urls[i] = url
+                    env = {**env, "DDB_JUDGE_URLS": json.dumps(urls)}
+            try:
+                return await self._run_shared_verifier(
+                    timeout_sec=self._verifier_timeout_sec,
+                    user=user,
+                    env={**env, "REFERENCE_JUDGE_PAIR": pair},
+                )
+            except RewardFileNotFoundError:
+                if attempt == 3:
+                    raise
+
     async def _run_verifier(self) -> None:
         if self.config.verifier.disable:
             return
@@ -94,17 +148,24 @@ class SingleStepTrial(Trial):
         mode = resolve_task_verifier_mode(self.task.config)
         user = self.task.config.verifier.user
         try:
+            judge_env = await self._judge_copy_env()
             if mode == VerifierEnvironmentMode.SEPARATE:
                 self.result.verifier_result = await self._run_separate_verifier(
                     key="trial",
                     timeout_sec=self._verifier_timeout_sec,
                     artifacts_dir=self.paths.artifacts_dir,
                     user=user,
+                    env=judge_env,
+                )
+            elif self.task.config.metadata.get("ddb_judge_copies") == "reference":
+                self.result.verifier_result = await self._run_reference_verifier(
+                    judge_env, user
                 )
             else:
                 self.result.verifier_result = await self._run_shared_verifier(
                     timeout_sec=self._verifier_timeout_sec,
                     user=user,
+                    env=judge_env,
                 )
         except asyncio.TimeoutError as exc:
             raise VerifierTimeoutError(

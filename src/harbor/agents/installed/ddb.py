@@ -61,6 +61,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 
 from harbor.agents.base import BaseAgent
+from harbor.agents.ddb_judge_copies import create_judge_copy
 from harbor.agents.ddb_handoff import (
     WorkspaceTransferError,
     completed_build,
@@ -516,6 +517,8 @@ class DDB(BaseAgent):
             self._config_value("DDB_CALLBACK_SECRET") or _default_callback_secret()
         )
         self._app_id_to_delete: str | None = None
+        self._copy_ids: set[str] = set()
+        self._judge_template: tuple[str, str, str] | None = None
 
     def _config_value(self, *keys: str) -> str | None:
         """First value found for any key in extra_env, then os.environ."""
@@ -660,12 +663,61 @@ class DDB(BaseAgent):
                 if resp.status_code != 404:
                     resp.raise_for_status()
 
+    async def judge_urls(self, judges: list[str]) -> list[str]:
+        if self._judge_template is None:
+            raise RuntimeError(
+                "Judge copies require a completed, validated static DDB preview"
+            )
+        template, revision, template_url = self._judge_template
+        urls = []
+        async with httpx.AsyncClient(
+            base_url=self._base_url,
+            headers={"Authorization": f"Bearer {self._api_key}"},
+            timeout=30,
+        ) as client:
+            for judge in judges:
+                # Finish an in-flight allocation before cancellation enters teardown.
+                pending = asyncio.create_task(
+                    create_judge_copy(
+                        client,
+                        template=template,
+                        revision=revision,
+                        template_url=template_url,
+                        judge=judge,
+                        journal=self.logs_dir / "judge-copies.jsonl",
+                        owned=self._copy_ids,
+                    )
+                )
+                try:
+                    url = await asyncio.shield(pending)
+                except asyncio.CancelledError:
+                    while not pending.done():
+                        try:
+                            await asyncio.shield(pending)
+                        except asyncio.CancelledError:
+                            continue
+                        except Exception:
+                            break
+                    if not pending.cancelled() and pending.exception() is not None:
+                        self.logger.warning(
+                            "DDB copy allocation failed during cancellation: %s",
+                            pending.exception(),
+                        )
+                    raise
+                if url in urls:
+                    raise RuntimeError("DDB assigned the same preview to two judges")
+                urls.append(url)
+        return urls
+
     @override
     async def teardown(self) -> None:
         """Delete the DDB app only now, after verification: the verifier's VLM
         leg judges the app through its preview URL, which the deletion tears
         down. Deleting inside ``run()`` left the verifier judging a dead URL.
         """
+        for copy_id in self._copy_ids:
+            await self._delete_ddb_app(copy_id)
+        self._copy_ids.clear()
         await self._delete_ddb_app(self._app_id_to_delete)
         self._app_id_to_delete = None
 
@@ -970,6 +1022,8 @@ class DDB(BaseAgent):
         )
         await environment.upload_file(handoff_path, "/tmp/harbor_ddb_handoff.json")
         context.metadata["judge_handoff"] = handoff
+        if self._preview_mode == "static" and app_id and preview_url:
+            self._judge_template = (app_id, task["result"]["revision_id"], preview_url)
 
     # ------------------------------------------------------------------
     # Headless API
