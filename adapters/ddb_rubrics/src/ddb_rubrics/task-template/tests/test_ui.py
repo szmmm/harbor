@@ -239,7 +239,7 @@ def wait_for_app_ready(url: str, timeout: float) -> None:
         time.sleep(3)
 
 
-def create_tasks_jsonl(data: dict, base_url: str) -> Path:
+def create_tasks_jsonl(data: dict, urls: list[str]) -> Path:
     WORK_DIR.mkdir(parents=True, exist_ok=True)
     tasks_file = WORK_DIR / "tasks.jsonl"
     app_id = data.get("id", "000001")
@@ -255,7 +255,7 @@ def create_tasks_jsonl(data: dict, base_url: str) -> Path:
                     "web_name": app_id,
                     "id": f"1_{ui_idx}",
                     "ques": ques,
-                    "web": base_url,
+                    "web": urls[ui_idx],
                     "expected_result": ui["expected_result"],
                     "task": ui["task"],
                 }
@@ -464,7 +464,8 @@ def compute_score(data: dict) -> float:
 
 def main() -> None:
     override_url = os.environ.get("APP_BASE_URL")
-    if not override_url and not ORACLE_SOURCE_DIR.is_dir():
+    copy_urls = os.environ.get("DDB_JUDGE_URLS")
+    if copy_urls is None and not override_url and not ORACLE_SOURCE_DIR.is_dir():
         raise LocalVerificationNotImplementedError(
             "Local verification of downloaded DDB workspaces is not fully "
             "implemented. DDB did not provide a preview URL, and APP_BASE_URL "
@@ -485,8 +486,15 @@ def main() -> None:
         REWARD_PATH.write_text("0\n")
         sys.exit(1)
 
-    if override_url:
-        print(f"=== APP_BASE_URL set; skipping local dev server, using {override_url} ===")
+    if copy_urls is not None:
+        urls = json.loads(copy_urls)
+        if len(urls) != len(data["ui_instruct"]) or len(set(urls)) != len(urls):
+            raise PreviewReadinessError("Expected one distinct DDB copy per WebVoyager check")
+        for url in urls:
+            wait_for_app_ready(url, APP_READY_TIMEOUT)
+        proc = None
+    elif override_url:
+        print("=== Using supplied preview URL ===")
         proc, base_url = None, override_url
         wait_for_app_ready(base_url, APP_READY_TIMEOUT)
     else:
@@ -501,7 +509,9 @@ def main() -> None:
             sys.exit(0)
         proc, base_url = result
     try:
-        tasks_file = create_tasks_jsonl(data, base_url)
+        if copy_urls is None:
+            urls = [base_url] * len(data["ui_instruct"])
+        tasks_file = create_tasks_jsonl(data, urls)
         run_webvoyager(tasks_file)
         score = compute_score(data)
     finally:

@@ -287,3 +287,22 @@ Switching refreshes element references; screenshots and actions then target the
 selected page. Closed tabs and tabs from an old profile cannot be selected.
 Tab selection itself is not interaction evidence for a feature PASS. These tools
 do not change retry budgets, scoring, or the immediate meaning of `finish`.
+
+## Independent DDB judge rounds
+
+Harbor provisions a writable copy of the completed static revision for each browser
+judge before starting verification. The host uses the template owner's DDB key.
+The attempt's UUID, template revision and returned app identifiers are recorded in
+`agent/judge-copies.jsonl`. Lost responses, busy builds and temporary service
+failures retry the same UUID. Trial teardown deletes known copies before the template.
+
+The rubric verifier defaults to one round. To run three concurrent rubric judges
+per rollout, export `DDB_JUDGE_ROUNDS=3` in the environment that starts the Harbor
+runner (for example, `DDB_JUDGE_ROUNDS=3 ./rl.sh up` when bringing services up).
+Each judge gets its own browser, app copy, trace and evidence directory. Multi-round
+reports are under `verifier/round-1/`, `verifier/round-2/`, and so on. The VLM
+reward is the arithmetic mean of all requested rounds. An incomplete round makes
+the trial ineligible for a rubric reward. The trajectory component is computed once.
+
+WebGen allocates one copy per original UI check, keyed by WebVoyager task ID.
+The rubric round count applies only to training.

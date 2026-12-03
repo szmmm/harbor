@@ -1,5 +1,7 @@
 import asyncio
+import importlib.util
 import json
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from uuid import UUID
@@ -9,6 +11,8 @@ import pytest
 
 from harbor.agents.installed.ddb import DDB
 from harbor.trial.single_step import SingleStepTrial
+
+ROOT = Path(__file__).resolve().parents[2]
 
 
 def response_for(app, revision="baseline"):
@@ -62,6 +66,62 @@ def test_reference_pair_gets_two_copies_of_one_revision(tmp_path, monkeypatch):
     ]
     trial.agent = object()
     assert asyncio.run(trial._judge_copy_env()) == {}
+
+
+def test_separate_ui_checks_and_replayed_creation(tmp_path, monkeypatch):
+    keys = []
+
+    def handler(req):
+        assert req.method == "POST" and req.url.path == "/api/v1/apps/template/copy"
+        assert not req.content and req.headers["Authorization"] == "Bearer owner"
+        keys.append(req.headers["Idempotency-Key"])
+        if len(keys) == 1:
+            raise httpx.ReadError("response lost", request=req)
+        if len(keys) in (2, 3):
+            return httpx.Response(409 if len(keys) == 2 else 503)
+        return httpx.Response(201, json=response_for("a" if len(keys) == 4 else "b"))
+
+    agent = agent_for(tmp_path, monkeypatch, handler)
+    (tmp_path / "ui_instruct.json").write_text('{"ui_instruct":[{},{}]}')
+    trial = object.__new__(SingleStepTrial)
+    trial.agent = agent
+    trial.task = SimpleNamespace(
+        paths=SimpleNamespace(tests_dir=tmp_path),
+        config=SimpleNamespace(
+            metadata={"ddb_judge_copies": "webvoyager"},
+            verifier=SimpleNamespace(env={"VLM_STATIC_EVAL": "trajectory"}),
+        ),
+    )
+    trial.config = SimpleNamespace(verifier=SimpleNamespace(env={}))
+    assert asyncio.run(trial._judge_copy_env()) == {} and not keys
+    trial.config.verifier.env["VLM_STATIC_EVAL"] = "vlm"
+    env = asyncio.run(trial._judge_copy_env())
+    urls = json.loads(env["DDB_JUDGE_URLS"])
+    assert list(env) == ["DDB_JUDGE_URLS"]
+    assert keys[:4] == [keys[0]] * 4 and UUID(keys[4]) != UUID(keys[0])
+    assert urls == [response_for(app)["preview_url"] for app in ("a", "b")]
+    records = [
+        json.loads(line)
+        for line in (tmp_path / "judge-copies.jsonl").read_text().splitlines()
+    ]
+    assert [
+        (r["judge"], r["copy_id"]) for r in records if r["event"] == "requested"
+    ] == [("1_0", keys[0]), ("1_1", keys[4])]
+    path = ROOT / "adapters/ddb_rubrics/src/ddb_rubrics/task-template/tests/test_ui.py"
+    spec = importlib.util.spec_from_file_location("webgen_ui", path)
+    ui = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(ui)
+    ui.WORK_DIR = tmp_path
+    data = {"ui_instruct": [{"task": "click", "expected_result": "saved"}] * 2}
+    tasks = [
+        json.loads(line)
+        for line in ui.create_tasks_jsonl(data, urls).read_text().splitlines()
+    ]
+    assert [(t["id"], t["web"]) for t in tasks] == list(zip(["1_0", "1_1"], urls))
+    deleted = []
+    agent._delete_ddb_app = AsyncMock(side_effect=deleted.append)
+    asyncio.run(agent.teardown())
+    assert set(deleted[:-1]) == {"a", "b"} and deleted[-1] == "template"
 
 
 @pytest.mark.parametrize("failure", ["410", "422", "revision", "template", "503"])

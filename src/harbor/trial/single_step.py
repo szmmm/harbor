@@ -104,8 +104,25 @@ class SingleStepTrial(Trial):
             )
         if layout == "reference":
             judges = ["pass-1", "pass-2"]
+        elif layout == "rubric":
+            if any(
+                env.get(flag, "1").strip().lower() not in {"1", "true", "on", "yes"}
+                for flag in ("VLM_EXPLORE_ENABLED", "VLM_REWARD_ENABLED")
+            ):
+                return {}
+            count = int(env.get("DDB_JUDGE_ROUNDS", "1"))
+            judges = [f"round-{i + 1}" for i in range(count)]
+        elif layout == "webvoyager":
+            if env.get("VLM_STATIC_EVAL") not in {"vlm", "both"}:
+                return {}
+            checks = json.loads(
+                (self.task.paths.tests_dir / "ui_instruct.json").read_text()
+            )
+            judges = [f"1_{i}" for i in range(len(checks["ui_instruct"]))]
         else:
             raise ValueError(f"Unknown DDB judge layout: {layout}")
+        if not judges:
+            raise ValueError("DDB browser verification requires at least one judge")
         urls = await self.agent.judge_urls(judges)
         return {"DDB_JUDGE_URLS": json.dumps(urls)}
 

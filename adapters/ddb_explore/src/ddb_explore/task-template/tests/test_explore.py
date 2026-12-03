@@ -17,6 +17,7 @@ from typing import Any
 from urllib.request import Request, urlopen
 
 from browser_env import PlaywrightEnv, resolve_device
+from combine_rewards import rubric_diagnostics, valid_score
 from handoff import load_handoff
 from judge import RubricJudge
 from local_app import start_local_app
@@ -26,7 +27,6 @@ APP_SPEC_PATH = Path("/tests/app_spec.json")
 RUBRIC_PATH = Path("/tests/rubric.json")
 APP_DIR = Path("/app/workspace")
 REPORT_PATH = Path("/logs/verifier/explore-report.json")
-TRACE_PATH = Path("/logs/verifier/explore.trace.jsonl")
 APP_READY_TIMEOUT = float(os.environ.get("APP_READY_TIMEOUT", "120"))
 DEV_SERVER_STARTUP_TIMEOUT = 60.0
 
@@ -81,9 +81,10 @@ def _trace_writer(
     return sink, handle.close
 
 
-def _write_report(report: dict[str, Any]) -> None:
-    REPORT_PATH.parent.mkdir(parents=True, exist_ok=True)
-    REPORT_PATH.write_text(
+def _write_report(report: dict[str, Any], path: Path | None = None) -> None:
+    path = path or REPORT_PATH
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
         json.dumps(report, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
     )
@@ -135,6 +136,7 @@ async def run_probe(
     app_spec: dict[str, Any],
     rubric: dict[str, Any],
     *,
+    output_dir: Path,
     preview_error: str | None = None,
     handoff: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
@@ -159,7 +161,8 @@ async def run_probe(
         None if device_name.casefold() == "desktop" else resolve_device(device_name)
     )
 
-    sink, close_trace = _trace_writer(TRACE_PATH)
+    trace_path = output_dir / "explore.trace.jsonl"
+    sink, close_trace = _trace_writer(trace_path)
     env = PlaywrightEnv(
         headless=True,
         has_touch=device is not None,
@@ -172,7 +175,7 @@ async def run_probe(
             result = await RubricJudge(
                 env,
                 config,
-                REPORT_PATH.parent / "evidence",
+                output_dir / "evidence",
                 deadline_s=deadline_s,
                 source_root=APP_DIR,
                 trace_sink=sink,
@@ -200,7 +203,66 @@ async def run_probe(
             "deadline_s": deadline_s,
             "temperature": None if config.omit_temperature else config.temperature,
         },
-        "trace_path": str(TRACE_PATH),
+        "trace_path": str(trace_path),
+    }
+
+
+async def evaluate_round(app_url, directory, app_spec, rubric, handoff):
+    preview_error = (
+        await asyncio.to_thread(wait_for_app_ready, app_url, APP_READY_TIMEOUT)
+        if app_url
+        else "APP_BASE_URL is not set; a remote preview URL is required"
+    )
+    try:
+        if preview_error and "DDB_JUDGE_URLS" in os.environ:
+            raise RuntimeError(preview_error)
+        report = await run_probe(
+            app_url,
+            app_spec,
+            rubric,
+            output_dir=directory,
+            preview_error=preview_error,
+            handoff=handoff,
+        )
+    except Exception as exc:
+        report = {
+            "status": "evaluator_failed",
+            "scoring": "disabled",
+            "error": re.sub(
+                r"https?://[^\s<>\"']+",
+                "<URL redacted>",
+                f"{type(exc).__name__}: {exc}",
+            ),
+            "trace_path": str(directory / "explore.trace.jsonl"),
+        }
+    report["execution_source"] = "remote_preview"
+    report.setdefault("preview_readiness_error", preview_error)
+    report["handoff"] = handoff
+    return report
+
+
+async def evaluate_all(urls, app_spec, rubric, handoff):
+    count = len(urls)
+    if count == 1:
+        return await evaluate_round(
+            urls[0], REPORT_PATH.parent, app_spec, rubric, handoff
+        )
+
+    async def run_round(index, url):
+        directory = REPORT_PATH.parent / f"round-{index}"
+        report = await evaluate_round(url, directory, app_spec, rubric, handoff)
+        _write_report(report, directory / REPORT_PATH.name)
+        return report
+
+    rounds = await asyncio.gather(*(run_round(i, url) for i, url in enumerate(urls, 1)))
+    complete = all(r.get("status") == "completed" for r in rounds)
+    return {
+        "status": "completed" if complete else "evaluator_failed",
+        "score": sum(valid_score(r["score"]) for r in rounds) / count
+        if complete
+        else None,
+        "round_diagnostics": [rubric_diagnostics(r) for r in rounds],
+        "rounds": [f"round-{i}/{REPORT_PATH.name}" for i in range(1, count + 1)],
     }
 
 
@@ -209,12 +271,14 @@ def main() -> int:
         level=logging.INFO,
         format="%(asctime)s %(levelname)s %(name)s: %(message)s",
     )
-    if not _truthy("VLM_EXPLORE_ENABLED", "1"):
+    if not _truthy("VLM_EXPLORE_ENABLED", "1") or not _truthy(
+        "VLM_REWARD_ENABLED", "1"
+    ):
         _write_report(
             {
                 "status": "skipped",
                 "scoring": "disabled",
-                "reason": "VLM_EXPLORE_ENABLED is false",
+                "reason": "Browser rubric evaluation is disabled",
                 "findings": [],
             }
         )
@@ -257,37 +321,18 @@ def main() -> int:
             }
         )
         return 1
-    app_url = os.environ.get("APP_BASE_URL", "").strip()
-    preview_error = (
-        wait_for_app_ready(app_url, APP_READY_TIMEOUT)
-        if app_url
-        else "APP_BASE_URL is not set; a remote preview URL is required"
+    urls = (
+        json.loads(os.environ["DDB_JUDGE_URLS"])
+        if "DDB_JUDGE_URLS" in os.environ
+        else [os.environ.get("APP_BASE_URL", "").strip()]
     )
-    try:
-        report = asyncio.run(
-            run_probe(
-                app_url, app_spec, rubric, preview_error=preview_error, handoff=handoff
-            )
-        )
-    except Exception as exc:  # noqa: BLE001 - persist arbitrary judge failures
-        report = {
-            "status": "evaluator_failed",
-            "scoring": "disabled",
-            "error": re.sub(
-                r"https?://[^\s<>\"']+",
-                "<URL redacted>",
-                f"{type(exc).__name__}: {exc}",
-            ),
-            "findings": [],
-            "trace_path": str(TRACE_PATH),
-        }
-    report["execution_source"] = "remote_preview"
-    report.setdefault("preview_readiness_error", preview_error)
-    report["handoff"] = handoff
+    count = int(os.environ.get("DDB_JUDGE_ROUNDS", "1"))
+    if count < 1 or len(urls) != count or len(set(urls)) != count:
+        raise ValueError("Expected a distinct DDB judge URL for every rubric round")
+
+    report = asyncio.run(evaluate_all(urls, app_spec, rubric, handoff))
     _write_report(report)
-    status = str(report.get("status") or "evaluator_failed")
-    print(f"=== Exploratory probe report: {REPORT_PATH} ({status}) ===")
-    return 0 if status == "completed" else 1
+    return 0 if report.get("status") == "completed" else 1
 
 
 if __name__ == "__main__":

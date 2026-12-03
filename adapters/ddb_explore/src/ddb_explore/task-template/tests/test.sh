@@ -7,7 +7,7 @@ rm -f /logs/verifier/reward.txt /logs/verifier/reward.json \
     /logs/verifier/explore-report.json /logs/verifier/explore.trace.jsonl \
     /logs/verifier/webgen-report.json /logs/verifier/evaluation-result.json
 
-if [ -z "${APP_BASE_URL:-}" ] && [ -f /tmp/harbor_preview_url ]; then
+if [ -z "${DDB_JUDGE_URLS+x}" ] && [ -z "${APP_BASE_URL:-}" ] && [ -f /tmp/harbor_preview_url ]; then
     APP_BASE_URL="$(cat /tmp/harbor_preview_url)"
     export APP_BASE_URL
 fi

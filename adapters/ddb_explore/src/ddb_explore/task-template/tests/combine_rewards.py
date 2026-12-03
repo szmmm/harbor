@@ -43,6 +43,11 @@ def valid_score(value) -> float:
 
 def rubric_diagnostics(probe: dict) -> dict[str, float]:
     """Numeric rubric results for monitoring. The bridge logs them; only "reward" trains."""
+    if rounds := probe.get("round_diagnostics"):
+        return {
+            key: sum(r[key] for r in rounds) / len(rounds)
+            for key in set.intersection(*(set(r) for r in rounds))
+        }
     out = {}
     for key in ("coverage", "pass_rate"):
         value = probe.get(key)

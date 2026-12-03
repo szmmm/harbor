@@ -132,7 +132,7 @@ def test_readiness_reaches_normal_probe_without_local_fallback(
     )
     calls = []
 
-    async def run_probe(app_url, app_spec, rubric, *, preview_error=None, handoff=None):
+    async def run_probe(app_url, app_spec, rubric, *, output_dir, preview_error=None, handoff=None):
         calls.append((app_url, preview_error))
         return {"status": "completed", "score": 0}
 
@@ -144,3 +144,35 @@ def test_readiness_reaches_normal_probe_without_local_fallback(
         json.loads(explore.REPORT_PATH.read_text())["preview_readiness_error"]
         == calls[0][1]
     )
+
+
+@pytest.mark.parametrize("failed", [False, True])
+def test_copy_rounds_keep_separate_evidence_and_require_all_scores(tmp_path, monkeypatch, failed):
+    import test_explore as explore
+
+    urls = ["https://test/a?k=%2F", "https://test/b?k=%3D"]
+    monkeypatch.setenv("APP_BASE_URL", "https://test/template")
+    monkeypatch.setenv("DDB_JUDGE_URLS", json.dumps(urls))
+    monkeypatch.setenv("DDB_JUDGE_ROUNDS", "2")
+    monkeypatch.setenv("VLM_API_KEY", "judge")
+    for name in ("APP_SPEC_PATH", "RUBRIC_PATH"):
+        path = tmp_path / name
+        path.write_text("{}")
+        monkeypatch.setattr(explore, name, path)
+    monkeypatch.setattr(explore, "load_handoff", lambda _: {})
+    monkeypatch.setattr(explore, "REPORT_PATH", tmp_path / "explore-report.json")
+    monkeypatch.setattr(explore, "wait_for_app_ready", lambda *_: None)
+    calls = []
+
+    async def run_probe(url, *args, output_dir, **kwargs):
+        calls.append((url, output_dir.name))
+        if failed and url == urls[1]:
+            raise RuntimeError("judge timeout")
+        return {"status": "completed", "score": float(url == urls[1])}
+
+    monkeypatch.setattr(explore, "run_probe", run_probe)
+    assert explore.main() == int(failed)
+    assert sorted(calls) == list(zip(urls, ["round-1", "round-2"]))
+    report = json.loads(explore.REPORT_PATH.read_text())
+    assert report["score"] == (None if failed else 0.5)
+    assert all((tmp_path / name).is_file() for name in report["rounds"])
